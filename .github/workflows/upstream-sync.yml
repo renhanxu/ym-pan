@@ -1,0 +1,75 @@
+name: upstream-sync
+
+# 每天北京时间 09:07（UTC 01:07，避开整点高峰减少调度延迟）自动检查上游 YiMing918/ym-pan：
+#   有更新 → 快照式同步（重打本地补丁：Pages 项目名 ym-pan-renhanxu）→ 推送 → 触发 deploy.yml 自动上线 CF
+#   无更新 → 仅提交心跳（防 GitHub「60 天无仓库活动停用定时任务」）
+# 说明：
+#   - 本工作流推送到 main 用的是 GITHUB_TOKEN，不会递归触发 on:push 工作流；
+#     部署由本工作流在确有更新时显式调用 deploy.yml 完成（deploy 自带冒烟+安全测试门）。
+#   - 上游写法变化导致补丁失效时会显式报错终止（工作流变红，GitHub 会发邮件提醒），
+#     此时需要人工同步一次。
+
+on:
+  schedule:
+    - cron: '7 1 * * *'   # UTC 01:07 = 北京时间 09:07
+  workflow_dispatch:
+
+permissions:
+  contents: write
+  actions: write
+
+concurrency:
+  group: upstream-sync
+  cancel-in-progress: false
+
+jobs:
+  sync:
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+      - name: 同步上游（快照式，保留本地补丁）
+        env:
+          GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
+        run: |
+          set -e
+          git config user.name "github-actions[bot]"
+          git config user.email "github-actions[bot]@users.noreply.github.com"
+          git remote add upstream https://github.com/YiMing918/ym-pan.git
+          git fetch upstream main
+          echo "上游 HEAD: $(git rev-parse --short upstream/main) $(git log -1 --format='%s' upstream/main)"
+
+          # 1. 备份本仓库自有文件（上游树里没有的）
+          mkdir -p /tmp/keep/.github/workflows
+          cp .github/workflows/upstream-sync.yml /tmp/keep/.github/workflows/
+
+          # 2. 工作区/索引整体替换为上游树（含上游已删除的文件）
+          git rm -rq .
+          git checkout upstream/main -- .
+          git clean -fdq
+
+          # 3. 恢复自有文件
+          cp /tmp/keep/.github/workflows/upstream-sync.yml .github/workflows/upstream-sync.yml
+
+          # 4. 重打本地补丁：Pages 项目名（ym-pan 被原作者占用，必须用 ym-pan-renhanxu）
+          if ! grep -q -- '--project-name ym-pan --branch main' .github/workflows/deploy.yml; then
+            echo "::error::上游 deploy.yml 写法变化，项目名补丁无法应用，需人工同步"
+            exit 1
+          fi
+          sed -i 's/--project-name ym-pan --branch main/--project-name ym-pan-renhanxu --branch main/' .github/workflows/deploy.yml
+
+          # 5. 判定是否有实际变化（心跳文件不算）
+          echo "last upstream-sync check: $(date -u +%F)" > .github/upstream-sync-heartbeat.txt
+          git add -A
+          if git diff --cached --quiet -- . ':(exclude).github/upstream-sync-heartbeat.txt'; then
+            echo "上游无更新，仅提交心跳。"
+            git commit -m "chore: 每日同步检查心跳 $(date -u +%F) [skip ci]" || echo "心跳无变化，无需提交"
+            git push || true
+            exit 0
+          fi
+
+          UP_SHA=$(git rev-parse --short upstream/main)
+          UP_MSG=$(git log -1 --format='%s' upstream/main)
+          git commit -m "sync: 同步上游 ${UP_SHA} ${UP_MSG}（快照同步，保留项目名补丁）"
+          git push
+          echo "已同步上游更新，触发部署…"
+          gh workflow run deploy.yml --ref main
