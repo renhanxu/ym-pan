@@ -1,1 +1,1 @@
-last upstream-sync check: 2026-12-02
+last upstream-sync check: 2026-12-04
